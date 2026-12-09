@@ -1,11 +1,11 @@
 displayName: TorBlock
 type: middleware
 
-import: github.com/jpxd/torblock
+import: github.com/orthomatique/torblock
 
-summary: 'Blocks Tor exit nodes from accessing services'
+summary: 'Blocks requests coming from Tor exit nodes (list refreshed automatically).'
 
 testData:
-  Enabled: true
-  AddressListURL: "https://check.torproject.org/exit-addresses"
-  UpdateInterval: 3600
+  enabled: true
+  addressListURL: "https://check.torproject.org/exit-addresses"
+  updateIntervalSeconds: 3600

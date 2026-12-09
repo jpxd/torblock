@@ -1,26 +1,23 @@
-// Package torblock contains a Traefik plugin for blocking requests from the Tor network
+// Package torblock contains a Traefik plugin for blocking requests from the Tor network.
 package torblock
 
 import (
 	"context"
 	"fmt"
-	"io/ioutil"
-	"log"
 	"net"
 	"net/http"
 	"net/url"
-	"regexp"
-	"text/template"
 	"time"
 )
 
-var ipRegex = regexp.MustCompile(`\b\d+\.\d+\.\d+\.\d+\b`)
+// minUpdateInterval protects the Tor Project servers from aggressive polling.
+const minUpdateInterval = 60
 
 // Config for the plugin configuration.
 type Config struct {
-	Enabled               bool
-	AddressListURL        string
-	UpdateIntervalSeconds int
+	Enabled               bool   `json:"enabled,omitempty"`
+	AddressListURL        string `json:"addressListURL,omitempty"`
+	UpdateIntervalSeconds int    `json:"updateIntervalSeconds,omitempty"`
 }
 
 // CreateConfig creates the default plugin configuration.
@@ -34,111 +31,57 @@ func CreateConfig() *Config {
 
 // TorBlock plugin struct.
 type TorBlock struct {
-	next           http.Handler
-	name           string
-	template       *template.Template
-	enabled        bool
-	addressListURL string
-	updateInterval time.Duration
-	blockedIPs     *IPv4Set
-	client         *http.Client
+	next    http.Handler
+	name    string
+	enabled bool
+	list    *addressList
 }
 
-// New creates a new Demo plugin.
-func New(ctx context.Context, next http.Handler, config *Config, name string) (http.Handler, error) {
-	_, err := url.ParseRequestURI(config.AddressListURL)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse exit-addresses url")
+// New creates a new TorBlock middleware.
+//
+// Traefik calls New again every time the dynamic configuration changes, so the
+// address list (and its update goroutine) is shared between all instances
+// using the same URL and interval instead of being created per instance.
+func New(_ context.Context, next http.Handler, config *Config, name string) (http.Handler, error) {
+	u, err := url.ParseRequestURI(config.AddressListURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return nil, fmt.Errorf("torblock: invalid addressListURL %q", config.AddressListURL)
 	}
-	if config.UpdateIntervalSeconds < 60 {
-		return nil, fmt.Errorf("update interval cannot be lower than 60 seconds")
+	if config.UpdateIntervalSeconds < minUpdateInterval {
+		return nil, fmt.Errorf("torblock: updateIntervalSeconds cannot be lower than %d", minUpdateInterval)
 	}
 
-	a := &TorBlock{
-		next:           next,
-		name:           name,
-		template:       template.New("torblock").Delims("[[", "]]"),
-		enabled:        config.Enabled,
-		addressListURL: config.AddressListURL,
-		updateInterval: time.Duration(config.UpdateIntervalSeconds) * time.Second,
-		blockedIPs:     CreateIPv4Set(),
-		client: &http.Client{
-			Timeout: time.Second * 10,
-		},
+	t := &TorBlock{
+		next:    next,
+		name:    name,
+		enabled: config.Enabled,
 	}
-	a.UpdateBlockedIPs()
-	go a.UpdateWorker()
-
-	return a, nil
+	if t.enabled {
+		t.list = sharedAddressList(config.AddressListURL, time.Duration(config.UpdateIntervalSeconds)*time.Second)
+	}
+	return t, nil
 }
 
 // ServeHTTP handles all requests flowing through the plugin.
-func (a *TorBlock) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
-	// Check if enabled
-	if !a.enabled {
-		a.next.ServeHTTP(rw, req)
+func (t *TorBlock) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
+	if !t.enabled {
+		t.next.ServeHTTP(rw, req)
 		return
 	}
 
-	// Extract IP from remote address
-	remoteHost, _, err := net.SplitHostPort(req.RemoteAddr)
+	// Only the TCP peer is trusted: headers such as X-Forwarded-For can be forged.
+	host, _, err := net.SplitHostPort(req.RemoteAddr)
 	if err != nil {
-		log.Printf("torblock: failed to extract ip from remote address: %v", err)
-		a.next.ServeHTTP(rw, req)
+		logError.Printf("[%s] failed to extract ip from remote address %q: %v", t.name, req.RemoteAddr, err)
+		t.next.ServeHTTP(rw, req)
 		return
 	}
 
-	// Parse the IP, and skip filtering if not a valid IPv4 address
-	remoteIP, err := ParseIPv4(remoteHost)
-	if err != nil {
-		a.next.ServeHTTP(rw, req)
-		return
-	}
-
-	// Check if the IP is blocked and cancel request if needed
-	if a.blockedIPs.Contains(remoteIP) {
-		log.Printf("torblock: request denied (%s)", remoteHost)
+	if t.list.Contains(host) {
+		logInfo.Printf("[%s] request denied (%s)", t.name, host)
 		rw.WriteHeader(http.StatusForbidden)
 		return
 	}
 
-	// Continue
-	a.next.ServeHTTP(rw, req)
-}
-
-// UpdateWorker regularly updates the list of blocked IPs in a configurable update interval.
-func (a *TorBlock) UpdateWorker() {
-	for range time.Tick(a.updateInterval) {
-		a.UpdateBlockedIPs()
-	}
-}
-
-// UpdateBlockedIPs updates the list of blocked IPs via the addressListURL.
-func (a *TorBlock) UpdateBlockedIPs() {
-	res, err := a.client.Get(a.addressListURL)
-	if err != nil {
-		log.Printf("torblock: failed to update address list: %s", err)
-		return
-	}
-	if res.StatusCode != 200 {
-		log.Printf("torblock: failed to update address list: status code is %d", res.StatusCode)
-		return
-	}
-	body, err := ioutil.ReadAll(res.Body)
-	if err != nil {
-		log.Printf("torblock: failed to read address list body: %s", err)
-		return
-	}
-	bodyStr := string(body)
-
-	foundIPStrs := ipRegex.FindAllString(bodyStr, -1)
-	newSet := CreateIPv4Set()
-	for _, ipStr := range foundIPStrs {
-		ip, err := ParseIPv4(ipStr)
-		if err == nil {
-			newSet.Add(ip)
-		}
-	}
-	a.blockedIPs = newSet
-	log.Printf("torblock: updated blocked ip list (found %d ips)", len(foundIPStrs))
+	t.next.ServeHTTP(rw, req)
 }

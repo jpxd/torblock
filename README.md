@@ -1,115 +1,103 @@
 # TorBlock
-TorBlock is a [Traefik](https://traefik.io) plugin which can block requests originating from the Tor network. The publicly available list of Tor exit nodes (`https://check.torproject.org/exit-addresses`) is fetched regularly in order to identify the requests to be blocked.
+
+TorBlock is a [Traefik](https://traefik.io) middleware plugin which blocks requests coming from the Tor network.
+
+The public list of Tor exit nodes (`https://check.torproject.org/exit-addresses` by default) is downloaded
+when the middleware is first created, then refreshed periodically in the background. Requests whose
+source address is in the list get a `403 Forbidden`.
+
+Forked from [jpxd/torblock](https://github.com/jpxd/torblock), with these changes:
+
+- **One list per configuration, not per middleware instance.** Traefik re-creates middlewares on every
+  dynamic configuration change (e.g. each container start/stop with the Docker provider). The original
+  plugin downloaded the list again and leaked a new update goroutine each time.
+- **IPv6** addresses are supported, and IPv4-mapped IPv6 addresses (`::ffff:1.2.3.4`) are matched as IPv4.
+- **Safer updates:** a failed download, a non-200 answer or a list without any address keeps the previous
+  list. The response body is closed and its size capped.
+- Lists in the "one address per line" format (e.g. `https://check.torproject.org/torbulkexitlist`) work too.
+- Normal activity is logged on stdout (no more `ERR` lines in the Traefik logs).
+
+Requirements: Traefik v3 (tested with v3.8). It should also work on v2.
+
+## How the client address is determined
+
+Only the TCP peer address (`RemoteAddr`) is checked. `X-Forwarded-For` and similar headers are **ignored**,
+because a client can forge them. This means:
+
+- it works when Traefik is directly exposed to the Internet;
+- it does **not** work behind a CDN or another reverse proxy: the address checked would be the proxy's.
+
+If no list can be downloaded at startup, nothing is blocked until the next successful update.
 
 ## Configuration
 
-Requirements: `Traefik >= v2.5.5`
+| Option                  | Default                                       | Description                                      |
+|-------------------------|-----------------------------------------------|--------------------------------------------------|
+| `enabled`               | `true`                                        | `false` lets every request through               |
+| `addressListURL`        | `https://check.torproject.org/exit-addresses` | `http(s)` URL of the list to download            |
+| `updateIntervalSeconds` | `3600`                                        | Refresh interval, at least `60`                  |
 
-### Static
+Any IPv4/IPv6 address found as a whitespace-separated token in the downloaded file is blocked. Lines starting
+with `#` are ignored.
 
-For each plugin, the Traefik static configuration must define the module name (as is usual for Go packages).
+### Static configuration
 
-The following declaration (given here in YAML) defines an plugin:
-
-```yaml
-# Static configuration
-pilot:
-  token: xxxxx
-
-experimental:
-  plugins:
-    torblock:
-      moduleName: github.com/jpxd/torblock
-      version: v0.1.1
-```
-
-Here is an example of a file provider dynamic configuration (given here in YAML), where the interesting part is the `http.middlewares` section:
+The Traefik plugin catalog does not list forks, so this plugin is loaded as a
+[local plugin](https://doc.traefik.io/traefik/plugins/): the source code must be available inside the Traefik
+container under `/plugins-local/src/<moduleName>`.
 
 ```yaml
-# Dynamic configuration
-
-http:
-  routers:
-    my-router:
-      rule: host(`demo.localhost`)
-      service: service-foo
-      entryPoints:
-        - web
-      middlewares:
-        - my-middleware
-
-  services:
-   service-foo:
-      loadBalancer:
-        servers:
-          - url: http://127.0.0.1:5000
-  
-  middlewares:
-    my-middleware:
-      torblock:
-        enabled: true
-```
-
-### Local Mode
-
-Traefik also offers a developer mode that can be used for temporary testing or offline usage of plugins not hosted on GitHub. To use a plugin in local mode, the Traefik static configuration must define the module name (as is usual for Go packages) and a path to a [Go workspace](https://golang.org/doc/gopath_code.html#Workspaces), which can be the local GOPATH or any directory.
-
-The plugins must be placed in `./plugins-local` directory, which should be next to the Traefik binary.
-The source code of the plugin should be organized as follows:
-
-```
-./plugins-local/
-    └── src
-        └── github.com
-            └── jpxd
-                └── torblock
-                    ├── torblock.go
-                    ├── torblock_test.go
-                    ├── go.mod
-                    ├── LICENSE
-                    ├── Makefile
-                    └── README.md
-```
-
-```yaml
-# Static configuration
-pilot:
-  token: xxxxx
-
+# traefik.yml
 experimental:
   localPlugins:
-    example:
-      moduleName: github.com/jpxd/torblock
+    torblock:
+      moduleName: github.com/orthomatique/torblock
 ```
 
-(In the above example, the `torblock` plugin will be loaded from the path `./plugins-local/src/github.com/jpxd/torblock`.)
+```yaml
+# docker compose: Traefik service
+volumes:
+  - ./torblock:/plugins-local/src/github.com/orthomatique/torblock:ro
+```
+
+### Dynamic configuration
 
 ```yaml
-# Dynamic configuration
-
 http:
-  routers:
-    my-router:
-      rule: host(`demo.localhost`)
-      service: service-foo
-      entryPoints:
-        - web
-      middlewares:
-        - my-middleware
-
-  services:
-   service-foo:
-      loadBalancer:
-        servers:
-          - url: http://127.0.0.1:5000
-  
   middlewares:
-    my-middleware:
+    torblock:
       plugin:
         torblock:
           enabled: true
+          updateIntervalSeconds: 3600
 ```
 
-### Examples
+To protect every router of an entry point:
 
-You can also see a working example `docker-compose.yml` in the `examples` directory, which loads the plugin in local mode.
+```yaml
+# traefik.yml
+entryPoints:
+  websecure:
+    address: ":443"
+    http:
+      middlewares:
+        - torblock@file
+```
+
+Or with Docker labels:
+
+```yaml
+labels:
+  - traefik.http.middlewares.block-tor.plugin.torblock.enabled=true
+  - traefik.http.routers.my-router.middlewares=block-tor@docker
+```
+
+## Development
+
+```shell
+make test        # go test with the race detector
+make yaegi_test  # tests run with Yaegi, the interpreter Traefik uses for plugins
+make lint        # golangci-lint v2
+```
+
+`examples/docker-compose.yml` starts Traefik with the plugin loaded from this directory, in front of `whoami`.
