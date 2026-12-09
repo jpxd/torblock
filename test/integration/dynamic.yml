@@ -1,0 +1,56 @@
+http:
+  routers:
+    block:
+      rule: PathPrefix(`/block`)
+      service: whoami
+      middlewares: [block]
+    tag:
+      rule: PathPrefix(`/tag`)
+      service: whoami
+      middlewares: [tag]
+    legacy:
+      rule: PathPrefix(`/legacy`)
+      service: whoami
+      middlewares: [legacy]
+    off:
+      rule: PathPrefix(`/off`)
+      service: whoami
+      middlewares: [off]
+    proxied:
+      rule: PathPrefix(`/proxied`)
+      service: whoami
+      middlewares: [proxied]
+
+  services:
+    whoami:
+      loadBalancer:
+        servers:
+          - url: http://whoami
+
+  middlewares:
+    block:
+      plugin:
+        torblock:
+          addressListURL: http://lists:8080/list.txt
+    tag:
+      plugin:
+        torblock:
+          addressListURL: http://lists:8080/list.txt
+          mode: tag
+    # Configuration keys as documented for v0.1.x.
+    legacy:
+      plugin:
+        torblock:
+          Enabled: true
+          AddressListURL: http://lists:8080/list.txt
+          UpdateIntervalSeconds: 3600
+    off:
+      plugin:
+        torblock:
+          enabled: false
+          addressListURL: http://lists:8080/list.txt
+    proxied:
+      plugin:
+        torblock:
+          addressListURL: http://lists:8080/list.txt
+          trustedProxies: [203.0.113.5]

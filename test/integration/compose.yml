@@ -1,0 +1,105 @@
+# Integration test: real Traefik instances load the plugin from this repository
+# and block clients that have fixed "Tor exit" IPs on a private network.
+# Run with ./run.sh.
+
+x-traefik: &traefik
+  image: traefik:v3.8.1
+  volumes:
+    - ../..:/plugins-local/src/github.com/jpxd/torblock:ro
+    - ./dynamic.yml:/etc/traefik/dynamic.yml:ro
+  healthcheck:
+    test: [CMD, traefik, healthcheck, --ping]
+    interval: 1s
+    retries: 30
+  depends_on: [lists, whoami]
+
+x-client: &client
+  image: curlimages/curl:8.24.0
+  entrypoint: [sleep, infinity]
+  init: true
+
+services:
+  # Traefik with the default plugin runtime (Yaegi v1).
+  traefik:
+    <<: *traefik
+    command:
+      - --log.level=DEBUG
+      - --ping=true
+      - --entrypoints.web.address=:80
+      # The "proxy" client may forward client addresses.
+      - --entrypoints.web.forwardedHeaders.trustedIPs=203.0.113.5
+      - --providers.file.filename=/etc/traefik/dynamic.yml
+      - --experimental.localPlugins.torblock.moduleName=github.com/jpxd/torblock
+    networks:
+      net:
+        ipv4_address: 203.0.113.2
+
+  # Same setup with the new plugin runtime (Yaegi v2).
+  traefik-v2:
+    <<: *traefik
+    command:
+      - --log.level=DEBUG
+      - --ping=true
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.forwardedHeaders.trustedIPs=203.0.113.5
+      - --providers.file.filename=/etc/traefik/dynamic.yml
+      - --experimental.localPlugins.torblock.moduleName=github.com/jpxd/torblock
+      - --experimental.defaultRuntimeVersion=v2
+    networks:
+      net:
+        ipv4_address: 203.0.113.4
+
+  # Traefik v2.11, the last v2 release.
+  traefik-v2-11:
+    <<: *traefik
+    image: traefik:v2.11
+    command:
+      - --ping=true
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.forwardedHeaders.trustedIPs=203.0.113.5
+      - --providers.file.filename=/etc/traefik/dynamic.yml
+      - --experimental.localPlugins.torblock.moduleName=github.com/jpxd/torblock
+    networks:
+      net:
+        ipv4_address: 203.0.113.6
+
+  # Serves the mock exit list.
+  lists:
+    image: busybox:1.38
+    command: [httpd, -f, -p, "8080", -h, /www]
+    volumes:
+      - ./list.txt:/www/list.txt:ro
+    networks: [net]
+
+  whoami:
+    image: traefik/whoami:v1.12.0
+    networks: [net]
+
+  # Listed in list.txt.
+  tor:
+    <<: *client
+    networks:
+      net:
+        ipv4_address: 203.0.113.66
+
+  # Not listed.
+  clean:
+    <<: *client
+    networks:
+      net:
+        ipv4_address: 203.0.113.10
+
+  # A trusted reverse proxy (or CDN) that sets X-Forwarded-For.
+  proxy:
+    <<: *client
+    networks:
+      net:
+        ipv4_address: 203.0.113.5
+
+networks:
+  net:
+    ipam:
+      config:
+        # TEST-NET-3: looks like public addresses, routes nowhere.
+        - subnet: 203.0.113.0/24
+          ip_range: 203.0.113.128/25

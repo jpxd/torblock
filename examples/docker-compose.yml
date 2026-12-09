@@ -1,10 +1,9 @@
-version: "3.3"
+# Local example: docker compose -f examples/docker-compose.yml up
+# then open http://localhost (you are not a Tor exit node, so you get through).
 services:
-
   traefik:
-    image: traefik:latest
+    image: traefik:v3.8
     command:
-      - --api.insecure=true
       - --providers.docker=true
       - --providers.docker.exposedbydefault=false
       - --entrypoints.web.address=:80
@@ -13,13 +12,13 @@ services:
       - 80:80
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
-      - ../.:/plugins-local/src/github.com/jpxd/torblock
+      - ..:/plugins-local/src/github.com/jpxd/torblock:ro
 
   whoami:
-    image: traefik/whoami:latest
+    image: traefik/whoami
     labels:
       - traefik.enable=true
       - traefik.http.routers.whoami.rule=Host(`localhost`)
       - traefik.http.routers.whoami.entrypoints=web
-      - traefik.http.middlewares.block-tor-middleware.plugin.torblock.enabled=true
-      - traefik.http.routers.whoami.middlewares=block-tor-middleware@docker
+      - traefik.http.routers.whoami.middlewares=torblock@docker
+      - traefik.http.middlewares.torblock.plugin.torblock.enabled=true
