@@ -108,6 +108,12 @@ func TestConfigValidation(t *testing.T) {
 		{"bad url", func(c *Config) { c.AddressListURL = "bad" }, false},
 		{"non http url", func(c *Config) { c.AddressListURL = "file:///etc/hosts" }, false},
 		{"interval too low", func(c *Config) { c.UpdateIntervalSeconds = 59 }, false},
+		{"tag mode", func(c *Config) { c.Mode = "Tag" }, true},
+		{"empty mode", func(c *Config) { c.Mode = "" }, true},
+		{"bad mode", func(c *Config) { c.Mode = "redirect" }, false},
+		{"trusted proxies", func(c *Config) { c.TrustedProxies = []string{"10.0.0.1", " 172.16.0.0/12", "2001:db8::/32", ""} }, true},
+		{"bad trusted proxy", func(c *Config) { c.TrustedProxies = []string{"10.0.0.300"} }, false},
+		{"bad trusted cidr", func(c *Config) { c.TrustedProxies = []string{"10.0.0.0/33"} }, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -277,6 +283,93 @@ func TestRetryUntilFirstSuccess(t *testing.T) {
 	waitLoaded(t, l)
 	if !l.Contains(netip.MustParseAddr("192.0.2.1")) {
 		t.Error("list not loaded after retry")
+	}
+}
+
+func TestClientIP(t *testing.T) {
+	trusted, err := parsePrefixes([]string{"::ffff:10.0.0.0/104", "2001:db8:ffff::1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name       string
+		remoteAddr string
+		xff        []string
+		want       string
+	}{
+		{"no header", "203.0.113.1:80", nil, "203.0.113.1"},
+		{"untrusted peer ignores header", "203.0.113.1:80", []string{"192.0.2.1"}, "203.0.113.1"},
+		{"trusted peer", "10.0.0.1:80", []string{"192.0.2.1"}, "192.0.2.1"},
+		{"trusted v6 peer", "[2001:db8:ffff::1]:80", []string{"192.0.2.1"}, "192.0.2.1"},
+		{"rightmost untrusted wins", "10.0.0.1:80", []string{"192.0.2.66, 192.0.2.1, 10.0.0.2"}, "192.0.2.1"},
+		{"multiple header lines", "10.0.0.1:80", []string{"192.0.2.66", "192.0.2.1"}, "192.0.2.1"},
+		{"port and spaces", "10.0.0.1:80", []string{" 192.0.2.1:4711 "}, "192.0.2.1"},
+		{"garbage stops walk", "10.0.0.1:80", []string{"192.0.2.1, garbage, 10.0.0.2"}, "10.0.0.2"},
+		{"all trusted", "10.0.0.1:80", []string{"10.0.0.3, 10.0.0.2"}, "10.0.0.3"},
+		{"trusted peer without header", "10.0.0.1:80", nil, "10.0.0.1"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://localhost/", nil)
+			req.RemoteAddr = tt.remoteAddr
+			for _, v := range tt.xff {
+				req.Header.Add("X-Forwarded-For", v)
+			}
+			got, ok := clientIP(req, trusted)
+			if !ok || got != netip.MustParseAddr(tt.want) {
+				t.Errorf("got %s (%v), want %s", got, ok, tt.want)
+			}
+		})
+	}
+}
+
+func TestTrustedProxies(t *testing.T) {
+	srv := newListServer(t, testList)
+	cfg := configFor(srv.URL)
+	cfg.TrustedProxies = []string{"10.0.0.0/8"}
+	h := newHandler(t, cfg, okHandler)
+
+	tor := http.Header{"X-Forwarded-For": {"192.0.2.1"}}
+	if got := serve(h, "10.0.0.1:80", tor).Code; got != http.StatusForbidden {
+		t.Errorf("via trusted proxy: status %d, want %d", got, http.StatusForbidden)
+	}
+	if got := serve(h, "203.0.113.1:80", tor).Code; got != http.StatusNoContent {
+		t.Errorf("via untrusted peer: status %d, want %d", got, http.StatusNoContent)
+	}
+}
+
+func TestTagMode(t *testing.T) {
+	srv := newListServer(t, testList)
+	cfg := configFor(srv.URL)
+	cfg.Mode = modeTag
+
+	var got http.Header
+	next := http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		got = req.Header.Clone()
+		rw.WriteHeader(http.StatusNoContent)
+	})
+	h := newHandler(t, cfg, next)
+
+	spoofed := http.Header{"X-Tor-Exit": {"true"}, "X_tor_exit": {"true"}}
+
+	if code := serve(h, "192.0.2.1:80", spoofed).Code; code != http.StatusNoContent {
+		t.Errorf("tor: status %d, want %d", code, http.StatusNoContent)
+	}
+	if v := got.Values(tagHeader); len(v) != 1 || v[0] != "true" {
+		t.Errorf("tor: %s = %q, want [true]", tagHeader, v)
+	}
+
+	serve(h, "192.0.2.2:80", spoofed)
+	if len(got) != 0 {
+		t.Errorf("non-tor: spoofed headers passed on: %v", got)
+	}
+
+	// Spoofed headers are also removed while disabled.
+	cfg.Enabled = false
+	disabled := newHandler(t, cfg, next)
+	serve(disabled, "192.0.2.2:80", spoofed)
+	if len(got) != 0 {
+		t.Errorf("disabled: spoofed headers passed on: %v", got)
 	}
 }
 
