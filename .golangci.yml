@@ -1,0 +1,18 @@
+version: "2"
+
+# Traefik runs plugins with Yaegi, which lacks some newer Go features
+# (e.g. min/max, slices, atomic.Pointer). Do not enable "modernize".
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - errorlint
+    - gocritic
+    - misspell
+    - revive
+    - unconvert
+
+formatters:
+  enable:
+    - gofmt
+    - goimports

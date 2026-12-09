@@ -3,9 +3,10 @@ type: middleware
 
 import: github.com/jpxd/torblock
 
-summary: 'Blocks Tor exit nodes from accessing services'
+summary: 'Blocks or tags requests from Tor exit nodes, using the regularly updated list of the Tor Project.'
 
 testData:
-  Enabled: true
-  AddressListURL: "https://check.torproject.org/exit-addresses"
-  UpdateInterval: 3600
+  enabled: true
+  addressListURL: "https://check.torproject.org/torbulkexitlist"
+  updateIntervalSeconds: 3600
+  mode: block

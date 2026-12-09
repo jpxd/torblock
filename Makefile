@@ -1,20 +1,18 @@
-.PHONY: lint test vendor clean
+.PHONY: default lint test yaegi_test integration
 
-export GO111MODULE=on
+# Yaegi version used by Traefik v3.8 to run plugins.
+YAEGI_VERSION ?= v0.16.3
 
-default: lint test
+default: lint test yaegi_test
 
 lint:
 	golangci-lint run
 
 test:
-	go test -v -cover ./...
+	go test -race -cover ./...
 
 yaegi_test:
-	yaegi test -v .
+	go run github.com/traefik/yaegi/cmd/yaegi@$(YAEGI_VERSION) test -v .
 
-vendor:
-	go mod vendor
-
-clean:
-	rm -rf ./vendor
+integration:
+	./test/integration/run.sh
